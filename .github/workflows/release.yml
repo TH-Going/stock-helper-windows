@@ -1,0 +1,135 @@
+name: Release Windows NSIS
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check signing secret
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:TAURI_SIGNING_PRIVATE_KEY)) {
+            Write-Error "缺少 GitHub Actions Secret: TAURI_SIGNING_PRIVATE_KEY。请先在仓库 Settings -> Secrets and variables -> Actions 中配置更新签名私钥。"
+            exit 1
+          }
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build signed NSIS installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: pnpm tauri build --bundles nsis
+
+      - name: Prepare release assets and latest.json
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tauriConf = Get-Content "src-tauri/tauri.conf.json" -Raw -Encoding UTF8 | ConvertFrom-Json
+          $version = $tauriConf.version
+          $tag = if ($env:GITHUB_REF_TYPE -eq "tag" -and $env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "v$version" }
+
+          $nsisDir = "src-tauri/target/release/bundle/nsis"
+          $setupFile = Get-ChildItem $nsisDir -Filter "*-setup.exe" | Select-Object -First 1
+          $sigFile = Get-ChildItem $nsisDir -Filter "*-setup.exe.sig" | Select-Object -First 1
+          if (-not $setupFile -or -not $sigFile) {
+            Write-Error "未找到 NSIS 安装包或 .sig 签名文件"
+            exit 1
+          }
+
+          $outDir = "release-assets"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $assetName = "stock-helper-windows_${version}_x64-setup.exe"
+          $sigAssetName = "${assetName}.sig"
+          Copy-Item $setupFile.FullName (Join-Path $outDir $assetName) -Force
+          Copy-Item $sigFile.FullName (Join-Path $outDir $sigAssetName) -Force
+
+          $signature = (Get-Content $sigFile.FullName -Raw -Encoding UTF8).Trim()
+          $downloadUrl = "https://github.com/$($env:GITHUB_REPOSITORY)/releases/download/$tag/$assetName"
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $notes = "A股复盘助手 v${version} Windows 标准安装版。已安装旧版的用户可在软件内自动检查并一键更新。"
+
+          $manifest = [ordered]@{
+            version = $version
+            notes = $notes
+            pub_date = $pubDate
+            platforms = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                signature = $signature
+                url = $downloadUrl
+              }
+              "windows-x86_64-nsis" = [ordered]@{
+                signature = $signature
+                url = $downloadUrl
+              }
+            }
+          }
+          $manifestJson = $manifest | ConvertTo-Json -Depth 5
+          $outPath = Join-Path (Resolve-Path $outDir).Path "latest.json"
+          [System.IO.File]::WriteAllText($outPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "ASSET_NAME=$assetName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = $env:RELEASE_TAG
+          $version = $env:RELEASE_VERSION
+          $notesLines = @(
+            "A股复盘助手 v${version} Windows 标准安装版。",
+            "",
+            "- 首次安装：下载 ``$($env:ASSET_NAME)`` 双击安装即可。",
+            "- 已有旧版：软件启动时会自动检查更新，也可在「设置 -> 软件更新」手动一键升级。"
+          )
+          $notes = $notesLines -join "`n"
+          $files = Get-ChildItem "release-assets" -File | ForEach-Object { $_.FullName }
+
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "A股复盘助手 v${version}" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag @files --title "A股复盘助手 v${version}" --notes $notes --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

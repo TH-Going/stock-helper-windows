@@ -1,0 +1,10 @@
+node_modules/
+dist/
+src-tauri/target/
+data/
+*.log
+.DS_Store
+*.key
+*.key.pub
+*.pem
+release-assets/
